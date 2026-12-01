@@ -1,0 +1,200 @@
+name: Build Windows (portable zip + msi)
+
+# 从作者 .github/workflows/release.yml 裁剪 + 加固的 Windows 专用版。
+# 默认只出便携版；勾 with_msi 才额外出安装版：
+#   1) meatshell-<ver>-windows-x86_64.zip  —— 便携版（官方代码里叫 Target::WindowsPortable，
+#      解压即用，数据写在 exe 旁边的 config/，不碰 %APPDATA%）★ 默认产出
+#   2) meatshell-<ver>-windows-x86_64.msi  —— 安装版（WiX，保留作者的 continue-on-error）
+# 外加 SHA256SUMS.txt。
+#
+# 用法：放到 fork 的 .github/workflows/build-windows.yml -> Actions -> Run workflow。
+#
+# 与原文的差异（都是有意的）：
+#   - 版本号：原文用 $GITHUB_REF_NAME（手动触发时=分支名 main），这里用 Cargo.toml 版本 +git短SHA
+#   - 补了原文在 Windows 上跳过的 --version 校验（见 "Verify binary"）
+#   - 便携 zip 里多写 VERSION.txt / 可选预置空 config/，并生成 SHA256SUMS
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "自定义版本号（留空 = Cargo.toml 版本 +git短SHA，如 0.8.5+git4a60390）"
+        required: false
+        default: ""
+      clean_profile:
+        description: "便携版预置空 config/：首次启动不继承 %APPDATA%\\meatshell 的会话，彻底干净"
+        type: boolean
+        required: false
+        default: false
+      with_msi:
+        description: "顺便打安装版 msi（要装 WiX 3 + 编译 cargo-wix，多花约 5 分钟；失败不影响 zip）"
+        type: boolean
+        required: false
+        default: false
+      make_release:
+        description: "顺便在这个 fork 建 prerelease 并把 zip+msi 一起挂上（需 Workflow permissions = Read and write）"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: windows-x86_64
+    runs-on: windows-latest          # 原文 matrix: os: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc   # 原文 matrix.target
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-pc-windows-msvc
+
+      # 原文：cargo build --locked --release --target ${{ matrix.target }}
+      - name: Build (release)
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+
+      # 原文这一步写了 if: runner.os != 'Windows'，Windows 反而没校验过。
+      # 二进制坏了要到用户双击时才发现，所以这里补一次（非阻塞）。
+      - name: Verify binary
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/meatshell.exe"
+          if (-not (Test-Path $exe)) { throw "meatshell.exe 不存在" }
+          & $exe --version
+          "{0:N1} MB" -f ((Get-Item $exe).Length / 1MB)
+
+      # 版本号解析沿用原文 check-version 里那行 sed
+      - name: Resolve version
+        shell: bash
+        run: |
+          set -eu
+          VERSION="${{ inputs.version }}"
+          if [ -z "$VERSION" ]; then
+            BASE="$(sed -n '/^\[package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+            VERSION="${BASE}+git$(echo "${GITHUB_SHA}" | cut -c1-7)"
+          fi
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "TAG=v${VERSION}" >> "$GITHUB_ENV"
+          echo "构建版本 \`${VERSION}\`（$(echo "${GITHUB_SHA}" | cut -c1-7)）" >> "$GITHUB_STEP_SUMMARY"
+
+      # ── 便携版 zip：原文 Package 的 Windows 分支，加了 VERSION.txt / 可选 config/ ──
+      - name: Package portable zip
+        shell: bash
+        run: |
+          set -eu
+          STAGE="meatshell-${VERSION}-windows-x86_64"
+
+          mkdir "$STAGE"
+          cp "target/x86_64-pc-windows-msvc/release/meatshell.exe" "$STAGE/"
+          cp README.md README.en.md CHANGELOG.md THIRD_PARTY_NOTICES.md "$STAGE/" 2>/dev/null || true
+          mkdir -p "$STAGE/docs"
+          cp docs/REMOTE_MCP.md "$STAGE/docs/"
+
+          # 便携版自证：解压后不打开程序也能知道这是哪个自建版
+          cat > "$STAGE/VERSION.txt" <<EOF
+          meatshell ${VERSION}
+          commit: ${GITHUB_SHA}
+          built:  $(date -u +%Y-%m-%dT%H:%M:%SZ)
+          repo:   ${GITHUB_REPOSITORY}
+          target: x86_64-pc-windows-msvc
+
+          便携版说明：
+          - 直接双击 meatshell.exe 运行，无需安装。
+          - 所有数据（sessions.json / secret.key / known_hosts）写在 exe 同级的 config\ 目录，
+            日志写在 log\，不写入 %APPDATA%。整个文件夹可以拷到 U 盘带走。
+          - 如果放在 Program Files 这类只读位置，程序会自动退回 %APPDATA%\meatshell。
+          - 想从已安装的旧版继承会话：首次运行前删掉 config\ 目录即可（程序会复制一次旧数据）。
+          - 命令行 / MCP：meatshell.exe cli help
+          EOF
+
+          # clean_profile = true 时预置空 config/：代码里 portable 目录已存在且可写就直接用，
+          # 跳过从 %APPDATA% 复制旧会话的那段 migrate_legacy。
+          if [ "${{ inputs.clean_profile }}" = "true" ]; then
+            mkdir -p "$STAGE/config"
+          fi
+
+          7z a -tzip "${STAGE}.zip" "$STAGE" >/dev/null
+          echo "ASSET=${STAGE}.zip" >> "$GITHUB_ENV"
+          echo "- 便携版 \`${STAGE}.zip\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # ── 安装版 MSI：原文原样，仅版本号取 env ──
+      - name: Build MSI installer (Windows)
+        if: ${{ inputs.with_msi }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $VERSION = $env:VERSION
+          # WiX 3 toolset (candle/light) that cargo-wix drives.
+          choco install wixtoolset -y --no-progress
+          $candle = Get-ChildItem "C:\Program Files (x86)\WiX Toolset*\bin\candle.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($candle) { $env:PATH = "$($candle.DirectoryName);$env:PATH" }
+          cargo install cargo-wix --locked
+          cargo wix --no-build --nocapture --target x86_64-pc-windows-msvc --output "meatshell-$VERSION-windows-x86_64.msi"
+          echo "MSI=meatshell-$VERSION-windows-x86_64.msi" >> $env:GITHUB_ENV
+
+      - name: SHA256SUMS
+        shell: pwsh
+        run: |
+          $files = @("$env:ASSET")
+          if ($env:MSI) { $files += $env:MSI }
+          $lines = foreach ($f in $files) {
+            if (Test-Path $f) {
+              "{0}  {1}" -f (Get-FileHash $f -Algorithm SHA256).Hash.ToLower(), (Split-Path $f -Leaf)
+            }
+          }
+          $lines | Set-Content -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+
+      - name: Upload portable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64-portable
+          path: |
+            ${{ env.ASSET }}
+            SHA256SUMS.txt
+
+      - name: Upload MSI
+        if: env.MSI != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64-msi
+          path: ${{ env.MSI }}
+
+      # 原文只在 tag 上发 Release；这里给个手动开关，发到自己 fork 的 prerelease。
+      # 拆成两步是为了避免 MSI 没构建出来时 files 里出现空路径。
+      - name: Attach portable zip to Release (optional)
+        if: ${{ inputs.make_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: ${{ env.TAG }}
+          prerelease: true
+          fail_on_unmatched_files: true
+          files: |
+            ${{ env.ASSET }}
+            SHA256SUMS.txt
+          body: |
+            从 main 自建的 Windows 版本（非官方发布）。
+
+            - 便携版：`${{ env.ASSET }}`（解压即用，数据写在 exe 旁的 config\）
+            - 安装版：如果 MSI 构建成功，会作为另一个资产出现
+            - 提交：${{ github.sha }}
+
+      - name: Attach MSI to Release (optional)
+        if: ${{ inputs.make_release && env.MSI != '' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          prerelease: true
+          fail_on_unmatched_files: false
+          files: ${{ env.MSI }}
