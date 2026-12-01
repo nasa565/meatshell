@@ -7,6 +7,7 @@
 //!   * Route Slint callbacks to the right domain module.
 mod agents;
 mod auth_dialogs;
+mod auth_prompt;
 mod aux_windows;
 mod color_theme;
 mod completion;
@@ -426,3 +427,7 @@ mod text_editor_tests;
 #[cfg(test)]
 #[path = "../tests/app/modal_layers.rs"]
 mod modal_layers_tests;
+
+#[cfg(test)]
+#[path = "../tests/app/window_focus/mod.rs"]
+mod window_focus_tests;
